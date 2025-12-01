@@ -45,6 +45,8 @@ class WavTokenizer(nn.Module):
         self.backbone = backbone
         self.head = head
 
+        self = self.type(torch.bfloat16)
+
     @classmethod
     def from_hparams(cls, config_path: str) -> "Vocos":
         """

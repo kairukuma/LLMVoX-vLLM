@@ -6,10 +6,10 @@ config = {
     
     # Model paths
     "wav_config_path": "./WavTokenizer/configs/wavtokenizer_smalldata_frame75_3s_nq1_code4096_dim512_kmeans200_attn.yaml",
-    "wav_model_path": "./CHECKPOINTS/wavtokenizer_large_speech_320_24k.ckpt",
+    "wav_model_path": "./CHECKPOINTS/wavtokenizer_large_speech_320_24k_bf16_state_dict_only.ckpt",
     "encoder_model_path": "charsiu/g2p_multilingual_byT5_tiny_16_layers_100",
     "tokenizer_path": "google/byt5-small",
-    "llmvox_checkpoint_path": "./CHECKPOINTS/ckpt_english_tiny.pt",
+    "llmvox_checkpoint_path": "./CHECKPOINTS/ckpt_english_bfloat16.pt",
     
     # LLM settings
     "llm_checkpoint": "meta-llama/Llama-3.1-8B-Instruct",
@@ -29,7 +29,7 @@ config = {
     "system_prompt": "You are a friendly voicebot that answers questions in a concise way and do not use abbreviation.Give short responses",
     "initial_dump_size_1": 10,
     "initial_dump_size_2": 160,
-    "max_dump_size": 1280,
+    "max_dump_size": 480,
     "max_audio_length": 8000,
     
     # Special tokens

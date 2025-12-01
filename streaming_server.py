@@ -6,11 +6,15 @@ This is a FastAPI application that provides a streaming text-to-speech API
 endpoint. It uses a combination of a streaming LLM for text generation and
 two TTS models that alternate to provide low-latency speech synthesis.
 """
+import base64
+from contextlib import asynccontextmanager
+import io
 import time
 import asyncio
 import threading
 from queue import Queue, Empty
 import argparse
+import wave
 import torch
 import torch.nn.functional as F
 from fastapi import FastAPI, Request
@@ -26,6 +30,29 @@ from pydantic import BaseModel
 import numpy as np
 from inference.asr import ASR
 import re
+
+class TTSRequest(BaseModel):
+    """Request model for TTS endpoint."""
+    text: str
+
+# Define a model for the request body
+class STTRequest(BaseModel):
+    source_language: str
+    target_language: str
+    audio_base64: str
+
+
+class MMRequest(BaseModel):
+    audio_base64: str
+    image_list:list
+
+
+class VLMSRequest(BaseModel):
+    source_language: str
+    target_language: str
+    audio_base64: str
+    image_base64: str
+    
 def parse_arguments():
     """Parse command line arguments and override config."""
     parser = argparse.ArgumentParser(description="Streaming TTS API Server")
@@ -86,12 +113,44 @@ def parse_arguments():
     
     return config
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize models when the server starts up."""
+    global model_handler_1, model_handler_2, stream_llm_model,asr_model
+    
+    # Parse device IDs from config
+    device_id_1 = config["tts_device_1"]
+    device_id_2 = config["tts_device_2"]
+    
+    print("Loading models...")
+    
+    # Initialize model handlers on specified devices
+    model_handler_1 = ModelHandler(config,device_id=device_id_1)
+    model_handler_2 = ModelHandler(config,device_id=device_id_2)
+    
+    # Initialize LLM
+    if config["chat_type"] in ['voice','text']:
+        stream_llm_model = model_handler_2.initialize_stream_model()
+        if config['chat_type'] == 'voice':
+            asr_model=ASR(config)
+    elif config['chat_type'] == 'multimodal':
+        stream_llm_model = model_handler_2.initialize_stream_multimodal()
+    elif config['chat_type'] == 'visual_speech':
+        asr_model=ASR(config)
+        stream_llm_model = model_handler_2.initialize_vlm_model()
+    
+    print("All models loaded successfully!")
 
+    yield
+    
+    print("Shutting down...")
+    
 # Initialize FastAPI app
 app = FastAPI(
     title="Streaming TTS API",
     description="API for streaming text-to-speech synthesis with real-time LLM generation",
     version="1.0.0",
+    lifespan=lifespan
 )
 
 # Add CORS middleware to allow requests from web browsers
@@ -153,36 +212,8 @@ model_handler_1 = None
 model_handler_2 = None
 stream_llm_model = None
 
-@app.on_event("startup")
-async def startup_event():
-    """Initialize models when the server starts up."""
-    global model_handler_1, model_handler_2, stream_llm_model,asr_model
-    
-    # Parse device IDs from config
-    device_id_1 = config["tts_device_1"]
-    device_id_2 = config["tts_device_2"]
-    
-    print("Loading models...")
-    
-    # Initialize model handlers on specified devices
-    model_handler_1 = ModelHandler(config,device_id=device_id_1)
-    model_handler_2 = ModelHandler(config,device_id=device_id_2)
-    
-    # Initialize LLM
-    if config["chat_type"] in ['voice','text']:
-        stream_llm_model = model_handler_2.initialize_stream_model()
-        if config['chat_type'] == 'voice':
-            asr_model=ASR(config)
-    elif config['chat_type'] == 'multimodal':
-        stream_llm_model = model_handler_2.initialize_stream_multimodal()
-    elif config['chat_type'] == 'visual_speech':
-        asr_model=ASR(config)
-        stream_llm_model = model_handler_2.initialize_vlm_model()
-    
-    print("All models loaded successfully!")
-
-def text_streamer_producer(
-    request, 
+async def text_streamer_producer(
+    request: BaseModel, 
     stream_model: StreamModel, 
     text_token_queue_1: Queue, 
     text_token_queue_2: Queue
@@ -197,62 +228,85 @@ def text_streamer_producer(
         text_token_queue_2: Queue for the second TTS model
     """
     
+    global asr_model
+
     # List of token queues to alternate between
     active_queue = [text_token_queue_1, text_token_queue_2]  # Start with the first queue
     active_index = 0
-    
+
     # Collect all text outputs for logging
     text_outputs = []
     system_text = config["system_prompt"]
     if config['chat_type'] in ['voice','text']:
         # Get system prompt from config
-        if "text" in request:
+        if "text" in request.model_fields_set:
             prompt_text = request.text
             print(f"Received TTS request: {prompt_text}")
         else:
             prompt_text=asr_model.run_asr(request)
-        text_streamer = stream_model.predict({"system": system_text, "prompt": prompt_text})
-    elif config['chat_type'] == 'multimodal':
-        audio_data = request.audio_base64
-        image_list = request.image_list
-        text_streamer = stream_model.predict({"system": system_text,"audio_data":audio_data,"images_data":image_list})
-    elif config['chat_type'] == 'visual_speech':
-        prompt_text=asr_model.run_asr(request)
-        image_data = request.image_base64
-        text_streamer = stream_model.predict({"system": system_text,"prompt":prompt_text,"image_base64":image_data})
+            
+        text_streamer = stream_model.predict_async({"system": system_text, "prompt": prompt_text})
+    # elif config['chat_type'] == 'multimodal':
+    #     audio_data = request.audio_base64
+    #     image_list = request.image_list
+    #     text_streamer = stream_model.predict({"system": system_text,"audio_data":audio_data,"images_data":image_list})
+    # elif config['chat_type'] == 'visual_speech':
+    #     prompt_text=asr_model.run_asr(request)
+    #     image_data = request.image_base64
+    #     text_streamer = stream_model.predict({"system": system_text,"prompt":prompt_text,"image_base64":image_data})
+
+    async for chunk in text_streamer:
+
+        chunk_content = chunk.choices[0].delta.content
+
+        if chunk_content in ["", "-"]:
+
+            if chunk.choices[0].finish_reason == 'stop':
+                active_queue[active_index].put(config["eos_token"])
+            continue
+
+        chunk_content = chunk_content.strip()
+
+        text_outputs.append(chunk_content)
+
+        if chunk_content:
+            active_queue[active_index].put(chunk_content)
+
+            if chunk_content.endswith('.'):
+                active_index = 1 if active_index == 0 else 0
 
     # Process streaming tokens
-    eos = config["eos_token"]
-    with torch.inference_mode():
-        for output in text_streamer:
-            # Skip empty outputs
-            if output in ['', '-']:
-                continue
+    # eos = config["eos_token"]
+    # with torch.inference_mode():
+    #     for output in text_streamer:
+    #         # Skip empty outputs
+    #         if output in ['', '-']:
+    #             continue
 
-            output=output.strip()
-            # Clean the output text
-            if output!=eos:
-                output = clean_text(output, eos)
-            # Store for logging
-            text_outputs.append(output)
-            # Add to queue if not empty
-            if output:
-                # Put text token into active queue
-                active_queue[active_index].put(output)
-                # Switch to alternate queue when sentence ends
-                if output.endswith('.'):
-                    active_index = 1 if active_index == 0 else 0
+    #         output=output.strip()
+    #         # Clean the output text
+    #         if output!=eos:
+    #             output = clean_text(output, eos)
+    #         # Store for logging
+    #         text_outputs.append(output)
+    #         # Add to queue if not empty
+    #         if output:
+    #             # Put text token into active queue
+    #             active_queue[active_index].put(output)
+    #             # Switch to alternate queue when sentence ends
+    #             if output.endswith('.'):
+    #                 active_index = 1 if active_index == 0 else 0
     
     # Log the complete output
     print("Text generation complete.")
-    print("Generated text: " + " ".join(text_outputs))
+    # print("Generated text: " + " ".join(text_outputs))
 
 def audio_generator_sync(
     index: int,
     dump_size: int,
     model_handler: ModelHandler, 
     text_token_queue: Queue, 
-    audio_byte_queue: Queue
+    audio_byte_queue: Queue[bytes]
 ):
     """
     Thread function to generate audio from text tokens.
@@ -318,7 +372,7 @@ def audio_generator_sync(
                     pad_token = torch.tensor([pad_token_id]).unsqueeze(0).to(model_handler.device)
                     pad_token_embeddings = model_handler.llm_model(pad_token)
                     text_embeddings = pad_token_embeddings
-                
+
                 # Process each embedding token
                 for i in range(text_embeddings.shape[1]):
                     # Initial speech embedding or use previous token
@@ -339,6 +393,7 @@ def audio_generator_sync(
                     
                     # Generate next speech token
                     speech_decoder_output, _, kvcache = model_handler.model(speech_decoder_input, kvcache=kvcache)
+
                     logits = speech_decoder_output[:, -1, :]
                     probs = F.softmax(logits, dim=-1)
                     
@@ -352,7 +407,7 @@ def audio_generator_sync(
                     # Store current input for next iteration
                     speech_decoder_input_prev = speech_decoder_input
                     speech_gen_index += 1
-                    
+
                     # Check if we need to dump audio (enough tokens accumulated)
                     if len(speech_outputs) >= dump_size:
                         print(f"Received audio at {time.time()-start:.2f}s")
@@ -365,8 +420,10 @@ def audio_generator_sync(
                         audio_out = model_handler.wavtokenizer.decode(features, bandwidth_id=bandwidth_id).squeeze(0)
                         
                         # Convert to bytes and enqueue
-                        audio_bytes = audio_out.cpu().numpy().astype('float32').tobytes()
-                        audio_byte_queue.put(audio_bytes)
+                        audio_float32 = audio_out.cpu().numpy().astype('float32')
+                        # audio_float32 = np.clip(audio_float32, -1.0, 1.0)
+                        # audio_int16 = (audio_float32 * 32767).astype(np.int16)
+                        audio_byte_queue.put(audio_float32.tobytes())
                         print(f"Dumped audio at {time.time()-start:.2f}s")
                         
                         # Increase dump size for faster streaming (up to max)
@@ -425,7 +482,28 @@ def audio_generator_sync(
     audio_byte_queue.put(None)
     print("Audio generator finished.")
 
-async def audio_generator_async(audio_byte_queue_1, audio_byte_queue_2):
+def pcm_to_wav_bytes(pcm_data: bytes, nchannels: int, sampwidth: int, framerate: int) -> bytes:
+    """
+    Converts raw PCM audio bytes to WAV format bytes.
+
+    Args:
+        pcm_data: The raw PCM audio data as bytes.
+        nchannels: Number of audio channels (e.g., 1 for mono, 2 for stereo).
+        sampwidth: Sample width in bytes (e.g., 2 for 16-bit PCM).
+        framerate: Sampling rate in Hz (e.g., 44100).
+
+    Returns:
+        The audio data in WAV format as bytes.
+    """
+    with io.BytesIO() as wav_buffer:
+        with wave.open(wav_buffer, 'wb') as wf:
+            wf.setnchannels(nchannels)
+            wf.setsampwidth(sampwidth)
+            wf.setframerate(framerate)
+            wf.writeframes(pcm_data)
+        return wav_buffer.getvalue()
+    
+async def audio_generator_async(audio_byte_queue_1: Queue[bytes], audio_byte_queue_2: Queue[bytes]):
     """
     Asynchronous generator that yields audio bytes from the queues.
     
@@ -439,16 +517,15 @@ async def audio_generator_async(audio_byte_queue_1, audio_byte_queue_2):
     queue_list = [audio_byte_queue_1, audio_byte_queue_2]
     current_queue = queue_list[0]
     loop = asyncio.get_event_loop()
-    
+
     while True:
         try:
-            # Retrieve data from the queue with a timeout
+            # Retrieve data from the queue with a timeout, actually an int16 array in byte form
             audio_bytes = await loop.run_in_executor(None, current_queue.get, True, 1)
             
             if audio_bytes == 'end':
                 print("End of generation")
-                yield None
-                continue
+                break
                 
             if audio_bytes in [0, 1]:
                 # Switch active queue
@@ -458,7 +535,9 @@ async def audio_generator_async(audio_byte_queue_1, audio_byte_queue_2):
             if audio_bytes is None:
                 continue
                 
+            # wav_bytes = pcm_to_wav_bytes(audio_bytes,1,2,24000)
             yield audio_bytes
+            # yield f"{base64.b64encode(wav_bytes).decode('utf-8')}\n"
             
         except Empty:
             continue
@@ -467,29 +546,6 @@ async def audio_generator_async(audio_byte_queue_1, audio_byte_queue_2):
             break
     
     print("Audio generator async finished.")
-
-class TTSRequest(BaseModel):
-    """Request model for TTS endpoint."""
-    text: str
-
-# Define a model for the request body
-class STTRequest(BaseModel):
-    source_language: str
-    target_language: str
-    audio_base64: str
-
-
-class MMRequest(BaseModel):
-    audio_base64: str
-    image_list:list
-
-
-class VLMSRequest(BaseModel):
-    source_language: str
-    target_language: str
-    audio_base64: str
-    image_base64: str
-
 
 @app.post("/tts")
 async def tts(request: TTSRequest):
@@ -510,12 +566,14 @@ async def tts(request: TTSRequest):
     audio_byte_q_2 = Queue()
     
     # Start the text producer thread
-    producer_thread = threading.Thread(
-        target=text_streamer_producer,
-        args=(request, stream_llm_model, text_token_q_1, text_token_q_2),
-        daemon=True
-    )
-    producer_thread.start()
+    # producer_thread = threading.Thread(
+    #     target=text_streamer_producer,
+    #     args=(request, stream_llm_model, text_token_q_1, text_token_q_2),
+    #     daemon=True
+    # )
+    # producer_thread.start()
+
+    asyncio.create_task(text_streamer_producer(request, stream_llm_model, text_token_q_1, text_token_q_2))
     
     # Start the audio generator threads
     consumer_thread_1 = threading.Thread(
@@ -686,5 +744,5 @@ if __name__ == "__main__":
     uvicorn.run(
         app, 
         host=config["api_host"], 
-        port=config["api_port"]
+        port=config["api_port"],
     )

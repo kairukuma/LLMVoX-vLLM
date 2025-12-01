@@ -12,3 +12,5 @@ assets/image_sample.png
 assets/audio_sample_phi4.mp3
 temp.py
 streaming_server_mobile.py
+
+*.wav

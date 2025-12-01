@@ -1,0 +1,2 @@
+export PYTHONPATH=./WavTokenizer/:$PYTHONPATH
+python streaming_server.py --chat_type text --llm_checkpoint "Qwen/Qwen3-0.6B" --llm_device "cuda:0" --tts_device_1 1 --tts_device_2 1 --eos_token "<|im_end|>"

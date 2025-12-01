@@ -6,8 +6,9 @@ This module provides a streaming interface to LLMs like Llama, allowing
 token-by-token generation for real-time applications.
 """
 from threading import Thread
+from openai import OpenAI
 
-from typing import Dict, Generator
+from typing import AsyncGenerator, Dict, Generator
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, GenerationConfig, TextIteratorStreamer
 
@@ -20,6 +21,11 @@ class StreamModel:
         self.tokenizer = None
         self.model = None
         self.device =config["llm_device"]
+
+        self.client = OpenAI(
+            base_url="http://localhost:8901/v1",
+            api_key="EMPTY"
+        )
 
     def load(self):
         """
@@ -34,12 +40,41 @@ class StreamModel:
         # Load the model
         self.model = AutoModelForCausalLM.from_pretrained(
             self.config["llm_checkpoint"],
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             attn_implementation="flash_attention_2",  # Enable Flash Attention
             use_cache=True,              # Enable KV cache
-        ).to(self.device)
+            device_map=self.device
+        )
         
         print(f"LLM loaded successfully on {self.device}")
+
+    async def predict_async(self, request: Dict) -> AsyncGenerator:
+        """
+        Generate text using vllm endpoint.
+        
+        Args:
+            request: Dictionary with 'system' and 'prompt' keys
+            
+        Returns:
+            AsyncGenerator yielding text tokens as they're generated
+        """
+
+        system = request.pop("system")
+        prompt = request.pop("prompt")
+        
+        prompt = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
+
+        stream = self.client.chat.completions.create(
+            model="Qwen/Qwen3-4B-Instruct-2507-FP8",  # Specify the model name as served by vLLM
+            messages=prompt,
+            stream=True
+        )
+
+        for chunk in stream:
+            yield chunk
 
     def predict(self, request: Dict) -> Generator[str, None, None]:
         """
